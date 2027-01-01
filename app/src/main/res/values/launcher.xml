@@ -1,0 +1,12 @@
+<resources>
+    <string name="launcher_box" translatable="false">HiddenBox</string>
+    <color name="launcher_box">#16332F</color>
+    <string name="launcher_notes" translatable="false">Заметки</string>
+    <color name="launcher_notes">#FFAC39</color>
+    <string name="launcher_calc" translatable="false">Калькулятор</string>
+    <color name="launcher_calc">#4542A5</color>
+    <string name="launcher_docs" translatable="false">Документы</string>
+    <color name="launcher_docs">#2875E7</color>
+    <string name="launcher_tools" translatable="false">Инструменты</string>
+    <color name="launcher_tools">#137773</color>
+</resources>
