@@ -37,7 +37,7 @@ import java.io.IOException
 import java.security.GeneralSecurityException
 import java.text.Normalizer
 
-internal enum class Route { START, CREATE, UNLOCK, LIBRARY, SETTINGS, UPDATES, APPEARANCE, CODE, VIEW, BUSY }
+internal enum class Route { START, CREATE, UNLOCK, LIBRARY, PICKING, SETTINGS, UPDATES, APPEARANCE, CODE, VIEW, BUSY }
 internal enum class Request { CREATE, OPEN, RESTORE, BACKUP, RECOVER, EXPORT, IMPORT, RESELECT }
 internal data class Status(val title: String, val done: Long = 0, val total: Long = 0)
 internal data class Next(val task: Request, val item: String = ROOT, val folder: String = ROOT,
@@ -95,7 +95,7 @@ class VaultActivity : ComponentActivity() {
     private val quick get() = QuickUnlock(this, checkNotNull(selected))
 
     private val screenOff = object : BroadcastReceiver() {
-        override fun onReceive(context: Context?, intent: Intent?) { securePause() }
+        override fun onReceive(context: Context?, intent: Intent?) { screenTurnedOff() }
     }
 
     private val trees = registerForActivityResult(StartActivityForResult()) { result ->
@@ -273,26 +273,48 @@ class VaultActivity : ComponentActivity() {
     }
 
     internal fun pick(gallery: Boolean, reselect: Boolean = false) {
-        val next = Next(if (reselect) Request.RESELECT else Request.IMPORT, folder = directory)
-        closeAccess()
-        action = next
-        login()
+        if (screen != Route.LIBRARY || vault == null || readOnly || calculatorLocked) return
+        if (reselect != (retry != null) || (reselect && retry?.partial == null)) return
+        action = Next(if (reselect) Request.RESELECT else Request.IMPORT, folder = directory)
+        sheet = ""
+        message = ""
+        secureWindow(true)
+        screen = Route.PICKING
         try {
             if (gallery) photos.launch(PickVisualMediaRequest(PickVisualMedia.ImageAndVideo))
             else files.launch(Intent(Intent.ACTION_OPEN_DOCUMENT)
                 .addCategory(Intent.CATEGORY_OPENABLE).setType("*/*")
                 .addFlags(RW or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
                 .putExtra(Intent.EXTRA_LOCAL_ONLY, true).putExtra(Intent.EXTRA_ALLOW_MULTIPLE, !reselect))
-        } catch (_: Exception) { cancelSelection() }
+        } catch (_: Exception) {
+            capture(emptyList())
+            message = "Не удалось открыть окно выбора файлов."
+        }
     }
 
     private fun capture(uris: List<Uri>) {
-        val next = action ?: return cancelSelection()
+        val next = action ?: return
+        if (next.task !in listOf(Request.IMPORT, Request.RESELECT) || next.files.isNotEmpty()) return
         val sources = uris.filter { it.scheme == "content" }.distinct()
-        if (sources.isEmpty() || sources.size > 4096) return cancelSelection()
-        action = next.copy(files = sources)
-        login()
-        message = "Выбрано файлов: " + sources.size + ". Подтвердите вход для импорта."
+        action = null
+        val active = screen == Route.PICKING && vault != null && !calculatorLocked
+        if (active) {
+            secureWindow(protect)
+            screen = Route.LIBRARY
+        }
+        if (sources.isEmpty() || sources.size > 4096) {
+            if (active && next.task == Request.RESELECT) sheet = "resume"
+            if (sources.size > 4096) message = "Выберите не более 4096 файлов за раз."
+            return
+        }
+        val result = next.copy(files = sources)
+        if (active) {
+            offerImport(result)
+        } else if (selected != null && vault == null) {
+            // Screen-off revoked access while the picker was open. Keep only the selection.
+            action = result
+            login()
+        }
     }
 
     private fun failure(error: Throwable) = when (error) {
@@ -438,23 +460,27 @@ class VaultActivity : ComponentActivity() {
         }
         if (v.recovery) message = "Повреждена последняя версия. Открыта предыдущая только для чтения."
         when (next?.task) {
-            Request.IMPORT -> if (!readOnly && retry == null && next.files.isNotEmpty()) {
-                action = next
-                selectedCount = next.files.size
-                sheet = "mode"
-            }
-            Request.RESELECT -> if (retry != null && next.files.isNotEmpty()) {
-                val prev = retry!!
-                val updated = prev.reselect(next.files.first().toString())
-                if (updated.sources.first() != prev.sources.first()) releaseSource(Uri.parse(prev.sources.first()))
-                retry = updated
-                sheet = "resume"
-            }
+            Request.IMPORT, Request.RESELECT -> offerImport(next)
             Request.EXPORT -> next.parent?.let { parent ->
                 items.find { it.id == next.item }?.let { export(it, parent) }
             }
             Request.BACKUP, Request.RECOVER -> next.parent?.let { duplicate(it, next.task == Request.BACKUP) }
             else -> if (retry != null) sheet = "resume"
+        }
+    }
+
+    private fun offerImport(next: Next) {
+        if (readOnly || next.files.isEmpty()) return
+        val pending = retry
+        if (next.task == Request.IMPORT && pending == null) {
+            action = next
+            selectedCount = next.files.size
+            sheet = "mode"
+        } else if (next.task == Request.RESELECT && pending?.partial != null) {
+            val updated = pending.reselect(next.files.first().toString())
+            if (updated.sources.first() != pending.sources.first()) releaseSource(Uri.parse(pending.sources.first()))
+            retry = updated
+            sheet = "resume"
         }
     }
 
@@ -772,7 +798,10 @@ class VaultActivity : ComponentActivity() {
                 if (calculatorMode) preferencesScreen() else screen = Route.APPEARANCE
             }
             calculatorMode && screen in listOf(Route.START, Route.UNLOCK) -> lock()
-            sheet.isNotEmpty() -> { if (sheet == "mode") action = null; sheet = ""; focused = null }
+            sheet.isNotEmpty() -> {
+                if (sheet == "mode") { action = null; selectedCount = 0 }
+                sheet = ""; focused = null
+            }
             screen == Route.LIBRARY && selection != null -> selection = null
             fullscreen -> full(false)
             screen == Route.VIEW -> { releasePlayer(); now = null; go(directory) }
@@ -783,12 +812,21 @@ class VaultActivity : ComponentActivity() {
             }
             screen == Route.SETTINGS -> go(directory)
             screen == Route.LIBRARY && directory != ROOT -> go(items.firstOrNull { it.id == directory }?.parent ?: ROOT)
-            screen in listOf(Route.LIBRARY, Route.BUSY) -> lock()
+            screen in listOf(Route.LIBRARY, Route.PICKING, Route.BUSY) -> lock()
             else -> home()
         }
     }
 
+    internal fun screenTurnedOff() {
+        if (screen != Route.PICKING) return securePause()
+        val pending = action
+        lock()
+        action = pending
+    }
+
     private fun securePause() {
+        // The picker takes focus and pauses us. The vault UI stays hidden until its result.
+        if (screen == Route.PICKING) return
         if (vault != null || screen == Route.BUSY) lock()
         else {
             authVersion++

@@ -99,7 +99,7 @@ private fun VaultActivity.Sheet() {
             Text(title, fontSize = 22.sp, fontWeight = FontWeight.SemiBold, maxLines = 4, overflow = TextOverflow.Ellipsis)
             when (mode) {
                 "add" -> {
-                    Hint("После системного выбора подтвердите вход. Можно отметить сразу несколько файлов.")
+                    Hint("Можно отметить сразу несколько файлов. Затем выберите «Копировать» или «Переместить».")
                     Option(ShapeIcon.Image, "Галерея", "Фото и видео") { pick(true) }
                     Option(ShapeIcon.Folder, "Файлы", "Все типы файлов") { pick(false) }
                 }
@@ -308,6 +308,10 @@ internal fun CollectionUI(activity: VaultActivity) = with(activity) {
                             Route.CREATE, Route.UNLOCK -> SignIn()
                             Route.SETTINGS -> Preferences()
                             Route.UPDATES -> Updates()
+                            Route.PICKING -> {
+                                Hint("Ожидаем выбор файлов…")
+                                TextButton(onClick = { lock() }) { Text("Прервать и заблокировать") }
+                            }
                             Route.BUSY -> {
                                 Heading(progress.title)
                                 val p = progress

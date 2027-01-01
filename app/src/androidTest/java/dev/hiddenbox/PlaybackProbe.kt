@@ -304,29 +304,71 @@ class PlaybackProbe : Instrumentation() {
             })
     }
 
-    private fun checkCollectionPickers(activity: VaultActivity) {
+    private fun checkCollectionPickers(activity: VaultActivity, synthetic: Vault) {
+        check(synthetic.disk !is FolderDisk)
+        val folder = synthetic.entries.single { it.folder }.id
+        onUi { activity.display(synthetic); activity.go(folder) }
+        val calculator = activity.appearance == LauncherStyle.CALCULATOR
+        val initialAuth = activity.authVersion
         val launched = java.util.concurrent.CopyOnWriteArrayList<Intent>()
+        val uri = Uri.parse("content://probe/selected.mp4")
+        var cancel = false
+        var screenOff = false
         val monitor = object : ActivityMonitor() {
             override fun onStartActivity(intent: Intent): ActivityResult {
                 launched.add(intent)
-                return ActivityResult(Activity.RESULT_OK, Intent().setData(Uri.parse("content://probe/selected.mp4")))
+                check(activity.screen == Route.PICKING)
+                if (Build.VERSION.SDK_INT >= 29) activity.onTopResumedActivityChanged(false)
+                if (screenOff) activity.screenTurnedOff()
+                if (cancel) return ActivityResult(Activity.RESULT_CANCELED, null)
+                return ActivityResult(Activity.RESULT_OK, Intent().setData(uri))
             }
         }
         addMonitor(monitor)
         try {
             for (gallery in listOf(true, true, false)) {
-                onUi { activity.home(); activity.pick(gallery) }
-                waitUntil("collection selection") { activity.screen == Route.UNLOCK && activity.message.contains("Выбрано") }
+                onUi { activity.dialog("add"); activity.pick(gallery) }
+                waitUntil("import options") { activity.screen == Route.LIBRARY && activity.sheet == "mode" }
+                onUi {
+                    check(activity.vault === synthetic && activity.directory == folder && activity.selectedCount == 1)
+                    check(!activity.calculatorLocked && activity.authVersion == initialAuth)
+                    activity.back()
+                }
                 check(launched.last().action != Intent.ACTION_OPEN_DOCUMENT_TREE)
                 if (gallery && Build.VERSION.SDK_INT >= 33)
                     check(launched.last().action == android.provider.MediaStore.ACTION_PICK_IMAGES)
                 if (!gallery) check(launched.last().action == Intent.ACTION_OPEN_DOCUMENT && launched.last().type == "*/*")
             }
             check(launched.size == 3)
-            report("New gallery and files contracts: repeated selection without a destination prompt passed")
+            cancel = true
+            onUi { activity.pick(false) }
+            waitUntil("cancel picker") { activity.screen == Route.LIBRARY && activity.sheet.isEmpty() }
+            check(onUi { activity.vault === synthetic && activity.directory == folder && !activity.calculatorLocked })
+            cancel = false
+            onUi {
+                activity.retry = Batch(listOf(uri.toString()), folder, false, Entry(newId(), folder, "test", "video/mp4"))
+                activity.pick(false, reselect = true)
+            }
+            waitUntil("reselect") { activity.sheet == "resume" }
+            onUi {
+                check(activity.vault === synthetic && !activity.calculatorLocked && activity.authVersion == initialAuth)
+                activity.back()
+                activity.retry = null
+            }
+            report("Gallery, Files, cancellation and reselect retained the same unlocked folder. Calculator: $calculator")
+            screenOff = true
+            onUi { activity.pick(true) }
+            waitUntil("screen off during selection") { activity.vault == null && activity.screen != Route.PICKING }
+            waitForIdleSync()
+            onUi {
+                check(activity.sheet.isEmpty() && activity.calculatorLocked == calculator)
+                check(activity.screen == Route.UNLOCK || activity.screen == Route.START)
+            }
+            check(runCatching { synthetic.checkOpen() }.exceptionOrNull() is SessionClosed)
+            report("Screen off revoked vault access during import selection")
         } finally {
             removeMonitor(monitor)
-            onUi { activity.home() }
+            if (!calculator) onUi { activity.home() }
         }
     }
 
@@ -356,7 +398,6 @@ class PlaybackProbe : Instrumentation() {
             check(archive.id == activity.packageName && archive.version == BuildConfig.VERSION_NAME)
             check(archive.signers.isNotEmpty()) { "Missing signer in APK archive" }
             report("Update check: Android read package, version and signing certificate from base APK")
-            if (safFolder == null) checkCollectionPickers(activity)
             onUi { activity.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
         }
         val parent = safFolder?.let { testName ->
@@ -383,6 +424,11 @@ class PlaybackProbe : Instrumentation() {
         }
         val disk = if (parent == null) storage("work") else FolderDisk.fresh(activity, parent)
         val key = "я".toByteArray()
+        if (!settingsOnly && parent == null) {
+            val pickerVault = Vault.create(storage("picker"), activity.crypto, key)
+            pickerVault.mkdir(ROOT, "Test")
+            checkCollectionPickers(activity, pickerVault)
+        }
         val v = Vault.create(disk, activity.crypto, key)
         if (settingsOnly) {
             v.mkdir(ROOT, "Тест")
@@ -626,6 +672,10 @@ class PlaybackProbe : Instrumentation() {
         check(onUi { !activity.calculatorLocked && activity.screen == Route.UNLOCK && activity.vault == null })
         onUi { activity.back(); check(activity.calculatorLocked) }
         report("Wrong code, leading zero, expression, second authentication and relock passed")
+        if (!restart) {
+            check(verify("012789"))
+            checkCollectionPickers(activity, Vault.unlock(synthetic.disk, activity.crypto, "я".toByteArray()))
+        }
         if (restart) {
             check(verify("012789"))
             onUi {
