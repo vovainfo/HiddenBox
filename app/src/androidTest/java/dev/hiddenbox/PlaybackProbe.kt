@@ -377,7 +377,7 @@ class PlaybackProbe : Instrumentation() {
         if (launcherProbe == "calculator") {
             // Use only a synthetic location in the isolated test installation.
             check(targetContext.getSharedPreferences("collection", Activity.MODE_PRIVATE).edit()
-                .putString("folder", "content://probe/test-collection").commit())
+                .putString("folder", "content://com.android.externalstorage.documents/tree/primary%3Aprobe/document/primary%3Aprobe").commit())
         }
         fun storage(name: String): Bucket {
             val dir = root.resolve(name)
@@ -392,6 +392,8 @@ class PlaybackProbe : Instrumentation() {
         if (deletionModel) return checkDeletionModel(storage("delete"))
         val activity = startActivitySync(Intent(targetContext, VaultActivity::class.java)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)) as VaultActivity
+        waitUntil("load local vault links") { activity.screen != Route.LOADING }
+        check(!activity.linksFailed)
         if (!settingsOnly) {
             waitUntil("unlocked window") { activity.hasWindowFocus() }
             val archive = activity.packageManager.readUpdateApk(File(activity.packageCodePath))
@@ -681,15 +683,34 @@ class PlaybackProbe : Instrumentation() {
             onUi {
                 activity.display(synthetic)
                 activity.preferencesScreen()
+                activity.appearanceScreen()
+                check(activity.sheet == "confirmAppearance")
+            }
+            fun confirm(code: String) = runBlocking(Dispatchers.Main) { activity.confirmLauncher(code) }
+            check(!confirm("12789"))
+            check(confirm("012789"))
+            onUi {
+                check(activity.screen == Route.APPEARANCE)
+                activity.back()
                 activity.editCalculatorCode()
+                check(activity.sheet == "confirmCode")
+            }
+            check(confirm("012789"))
+            onUi {
                 activity.back()
                 check(activity.screen == Route.SETTINGS && !activity.calculatorLocked)
                 activity.editCalculatorCode()
             }
+            check(confirm("012789"))
             check(save("007893"))
             check(!verify("012789"))
             check(verify("007893"))
-            onUi { activity.lock(); check(activity.calculatorLocked) }
+            onUi {
+                activity.home()
+                check(!activity.calculatorLocked && activity.commonLogin && activity.vault == null)
+                activity.lock()
+                check(activity.calculatorLocked)
+            }
             check(Launcher(activity).select(LauncherStyle.BOX))
             report("Cold start, change code and rejection of previous code passed")
         }

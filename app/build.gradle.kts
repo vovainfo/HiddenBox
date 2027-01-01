@@ -10,8 +10,8 @@ android {
         applicationId = "dev.hiddenbox.prototype"
         minSdk = 26
         targetSdk = 36
-        versionCode = 9
-        versionName = "1.0.2"
+        versionCode = 11
+        versionName = "1.1.0"
         testInstrumentationRunner = "dev.hiddenbox.PlaybackProbe"
     }
     buildTypes {

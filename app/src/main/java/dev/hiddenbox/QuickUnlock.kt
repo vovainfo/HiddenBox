@@ -4,7 +4,6 @@ import android.annotation.TargetApi
 import android.app.Activity
 import android.content.Context
 import android.hardware.biometrics.BiometricPrompt
-import android.net.Uri
 import android.os.Build
 import android.os.CancellationSignal
 import android.security.keystore.KeyGenParameterSpec
@@ -16,8 +15,8 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
-internal class QuickUnlock(private val context: Context, folder: Uri) {
-    private val alias = "hb-" + binding(folder)
+internal class QuickUnlock(context: Context, localId: String) {
+    private val alias = "hb-" + localId
     private val file = File(context.noBackupFilesDir, alias)
     private fun store() = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
     val enabled get() = Build.VERSION.SDK_INT >= 28 && file.isFile

@@ -76,7 +76,7 @@ private fun VaultActivity.Sheet() {
     val mode = sheet
     if (mode.isEmpty()) return
     Dialog(onDismissRequest = { back() }, properties = DialogProperties(securePolicy =
-        if (protect) SecureFlagPolicy.SecureOn else SecureFlagPolicy.Inherit)) {
+        if (protect || mode in listOf("confirmAppearance", "confirmCode", "forget")) SecureFlagPolicy.SecureOn else SecureFlagPolicy.Inherit)) {
         Column(Modifier.widthIn(max = 480.dp).background(Ink, RoundedCornerShape(24.dp))
             .border(1.dp, Edge, RoundedCornerShape(24.dp)).verticalScroll(rememberScrollState()).padding(20.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -94,10 +94,44 @@ private fun VaultActivity.Sheet() {
                 "backup" -> "Резервная копия"
                 "recover" -> "Восстановление"
                 "discard" -> "Отменить импорт?"
+                "forget" -> "Отключить привязку?"
+                "confirmAppearance", "confirmCode" -> "Подтвердите код"
                 else -> file?.name.orEmpty()
             }
             Text(title, fontSize = 22.sp, fontWeight = FontWeight.SemiBold, maxLines = 4, overflow = TextOverflow.Ellipsis)
             when (mode) {
+                "confirmAppearance", "confirmCode", "forget" -> {
+                    val forget = mode == "forget"
+                    val scope = rememberCoroutineScope()
+                    var secret by remember(mode) { mutableStateOf("") }
+                    var checking by remember(mode) { mutableStateOf(false) }
+                    var failed by remember(mode) { mutableStateOf(false) }
+                    Hint(if (forget) "Для следующего входа понадобится выбрать папку вручную. Файлы останутся на диске. Запомните расположение папки."
+                        else "Введите текущий код калькулятора. Эта настройка действует на всём телефоне.")
+                    OutlinedTextField(secret, {
+                        if (forget || (it.length <= 12 && it.all { c -> c in '0'..'9' })) {
+                            secret = it
+                            failed = false
+                        }
+                    }, Modifier.fillMaxWidth(), singleLine = true, enabled = !checking, shape = Round,
+                        label = { Text(if (forget) "Пароль хранилища" else "Код калькулятора") },
+                        visualTransformation = PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(keyboardType =
+                            if (forget) KeyboardType.Password else KeyboardType.NumberPassword))
+                    if (failed) Text("Неверный код калькулятора.", color = Scheme.error)
+                    Action(if (forget) "Отключить привязку" else "Подтвердить",
+                        !checking && (if (forget) secret.isNotEmpty() else validCalculatorCode(secret))) {
+                        val value = secret
+                        secret = ""
+                        if (forget) forgetCurrent(value) else {
+                            checking = true
+                            scope.launch {
+                                failed = !confirmLauncher(value)
+                                checking = false
+                            }
+                        }
+                    }
+                }
                 "add" -> {
                     Hint("Можно отметить сразу несколько файлов. Затем выберите «Копировать» или «Переместить».")
                     Option(ShapeIcon.Image, "Галерея", "Фото и видео") { pick(true) }
@@ -270,7 +304,7 @@ private fun VaultActivity.Viewer() {
                 exo?.pause()
                 dialog("delete", entry)
             }
-            Tool(ShapeIcon.Lock, "Заблокировать") { lock() }
+            Tool(ShapeIcon.Lock, "Заблокировать") { home() }
         }
         if (!fullscreen) Note()
         Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
@@ -304,6 +338,7 @@ internal fun CollectionUI(activity: VaultActivity) = with(activity) {
                         verticalArrangement = Arrangement.spacedBy(16.dp)
                     ) {
                         when (screen) {
+                            Route.LOADING -> LinearProgressIndicator(Modifier.fillMaxWidth())
                             Route.START -> Welcome()
                             Route.CREATE, Route.UNLOCK -> SignIn()
                             Route.SETTINGS -> Preferences()
@@ -447,18 +482,22 @@ private fun VaultActivity.SignIn() {
     val title = when {
         creating -> "Новое хранилище"
         restoring -> "Проверка копии"
+        manualLogin -> "Открыть папку вручную"
+        connecting -> "Подключить хранилище"
         else -> "Вход в хранилище"
     }
     Row(verticalAlignment = Alignment.CenterVertically) {
         Brand(Modifier.weight(1f))
-        Tool(ShapeIcon.Close, "Другие варианты") { home() }
+        if (!commonLogin) Tool(ShapeIcon.Close, "Отмена") { home() }
     }
     Spacer(Modifier.height(8.dp))
     Mark(ShapeIcon.Lock, Mint, 40)
     Heading(title)
     Note()
-    if (creating) Hint("Будет создана отдельная папка HiddenBox-… Сохраните пароль. При потере пароля и биометрии даже резервная копия не вернёт доступ.")
+    if (creating) Hint("Будет создана отдельная папка HiddenBox-… Для входа без выбора папки задайте уникальный пароль. Без пароля и биометрии восстановить доступ нельзя.")
     else if (restoring) Hint("Введите пароль, с которым была создана копия. Для восстановления выберите отдельную папку.")
+    else if (manualLogin) Hint("Введите пароль выбранной папки. Привязка для входа не изменится.")
+    else if (connecting) Hint("Введите пароль этой папки. Если пароль уже используется, папка откроется вручную.")
     @Composable fun field(label: String, value: String, set: (String) -> Unit) {
         OutlinedTextField(value, set, Modifier.fillMaxWidth(), label = { Text(label) }, singleLine = true,
             shape = Round, visualTransformation = PasswordVisualTransformation(),
@@ -473,8 +512,11 @@ private fun VaultActivity.SignIn() {
         canSubmitPassword(password, if (creating) confirm else null)) {
         authenticate(password); password = ""; confirm = ""
     }
-    if (!creating && biometric) Option(ShapeIcon.Lock, "Войти по биометрии") { biometrics() }
-    TextButton(onClick = { home() }, modifier = Modifier.fillMaxWidth()) { Text("Другие варианты") }
+    if (commonLogin && biometric) Option(ShapeIcon.Lock, "Войти по биометрии") { biometrics() }
+    if (commonLogin && unavailable) Option(ShapeIcon.Folder, "Открыть папку вручную") { choose(Request.MANUAL) }
+    if (commonLogin) TextButton(onClick = { updatesScreen() }, modifier = Modifier.fillMaxWidth()) {
+        Text("Обновления приложения")
+    }
 }
 
 @Composable
@@ -484,11 +526,12 @@ private fun VaultActivity.Welcome() {
     Heading("Личное хранилище")
     Hint("Файлы, фото и видео под одним паролем. Для создания хранилища выберите папку в «Документах». Место сохранения запомнится.")
     Note()
-    if (hasVault) Action("Продолжить") { last() }
-    else Action("Создать хранилище") { choose(Request.CREATE) }
-    if (hasVault) Option(ShapeIcon.Add, "Создать хранилище") { choose(Request.CREATE) }
-    Option(ShapeIcon.Folder, "Открыть хранилище", "Папка HiddenBox-…") { choose(Request.OPEN) }
-    Option(ShapeIcon.Down, "Восстановить из копии", "Папка HB-Backup-…") { choose(Request.RESTORE) }
+    if (linksFailed) Option(ShapeIcon.Folder, "Открыть папку вручную") { choose(Request.MANUAL) }
+    else {
+        Action("Создать хранилище") { choose(Request.CREATE) }
+        Option(ShapeIcon.Folder, "Открыть хранилище", "Папка HiddenBox-…") { choose(Request.OPEN) }
+        Option(ShapeIcon.Down, "Восстановить из копии", "Папка HB-Backup-…") { choose(Request.RESTORE) }
+    }
     TextButton(onClick = { legacy() }, modifier = Modifier.fillMaxWidth()) { Text("Видео из старых папок HB-…") }
     TextButton(onClick = { updatesScreen() }, modifier = Modifier.fillMaxWidth()) { Text("Обновления приложения") }
 }
@@ -516,13 +559,13 @@ private fun VaultActivity.Preferences() {
         }
     }
     Hint("Доступ и экран")
-    if (Build.VERSION.SDK_INT >= 28) {
+    if (Build.VERSION.SDK_INT >= 28 && linked && !readOnly) {
         Option(ShapeIcon.Lock, if (biometric) "Отключить биометрию" else "Вход по биометрии",
-            if (!canEnroll && !biometric) "Сначала откройте коллекцию по паролю" else "На этом устройстве") {
+            if (biometric) "Для текущей папки" else "Назначить эту папку для входа по биометрии телефона") {
             if (biometric) disableQuick() else if (canEnroll) biometrics()
             else message = "Для подключения биометрии откройте хранилище по паролю."
         }
-    } else Hint("Биометрия доступна с Android 9. На этом устройстве вход по паролю.")
+    } else if (Build.VERSION.SDK_INT < 28) Hint("Биометрия доступна с Android 9.")
     Option(ShapeIcon.Adjust, "Защита от снимков", if (protect) "Включена" else "Отключена") {
         if (protect) dialog("capture") else toggleShield()
     }
@@ -530,8 +573,17 @@ private fun VaultActivity.Preferences() {
     if (!readOnly) Option(ShapeIcon.Down, "Создать резервную копию", "Все сохранённые файлы · с проверкой") {
         dialog("backup")
     }
-    Option(ShapeIcon.Folder, "Сменить хранилище", "Текущая коллекция будет закрыта") { home() }
-    Option(ShapeIcon.Lock, "Заблокировать") { lock() }
+    if (!linksFailed) {
+        Option(ShapeIcon.Down, "Восстановить из копии", "В новую папку") { choose(Request.RESTORE) }
+        Option(ShapeIcon.Add, "Создать хранилище", "Текущая коллекция будет закрыта") { choose(Request.CREATE) }
+        Option(ShapeIcon.Folder, "Подключить хранилище", "Для входа по паролю") { choose(Request.OPEN) }
+    }
+    Option(ShapeIcon.Folder, "Открыть папку вручную", "Без изменения привязки") { choose(Request.MANUAL) }
+    if (linked && !readOnly) Option(ShapeIcon.Close, "Отключить привязку", "Оставить файлы на диске") {
+        dialog("forget")
+    }
+    TextButton(onClick = { legacy() }) { Text("Видео из старых папок HB-…") }
+    Option(ShapeIcon.Lock, "Заблокировать") { home() }
     Hint("Приложение")
     Option(ShapeIcon.Down, "Обновления приложения", "HiddenBox ${BuildConfig.VERSION_NAME} · Хранилище закроется") {
         updatesScreen()
@@ -698,7 +750,7 @@ private fun VaultActivity.Library() {
                 Tool(ShapeIcon.Search, "Поиск") { searching = !searching; query = "" }
                 Tool(ShapeIcon.Adjust, "Настройки") { preferencesScreen() }
             }
-            Tool(ShapeIcon.Lock, "Заблокировать") { lock() }
+            Tool(ShapeIcon.Lock, "Заблокировать") { home() }
         }
         if (searching && marked == null) OutlinedTextField(query, { query = it }, Modifier.fillMaxWidth(), singleLine = true,
             placeholder = { Text("Поиск во всех папках") }, shape = Round,

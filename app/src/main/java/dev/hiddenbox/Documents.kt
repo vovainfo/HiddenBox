@@ -118,8 +118,8 @@ internal class FolderDisk(private val app: Context, val folder: Uri) : Bucket {
 
 internal fun binding(folder: Uri) = sha().digest(folder.toString().toByteArray()).joinToString("") { "%02x".format(it) }
 
-internal class LocalJournal(app: Context, folder: Uri) : Journal {
-    private val file = AtomicFile(File(app.noBackupFilesDir, "pending-" + binding(folder)))
+internal class LocalJournal(app: Context, localId: String) : Journal {
+    private val file = AtomicFile(File(app.noBackupFilesDir, "pending-" + localId))
     override fun read(): ByteArray? = try { file.readFully() } catch (_: FileNotFoundException) { null }
     override fun write(data: ByteArray?) {
         if (data == null) { file.delete(); return }

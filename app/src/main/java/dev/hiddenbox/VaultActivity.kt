@@ -19,6 +19,7 @@ import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts.*
 import androidx.compose.runtime.*
 import androidx.core.content.ContextCompat
+import androidx.core.net.toUri
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -37,8 +38,8 @@ import java.io.IOException
 import java.security.GeneralSecurityException
 import java.text.Normalizer
 
-internal enum class Route { START, CREATE, UNLOCK, LIBRARY, PICKING, SETTINGS, UPDATES, APPEARANCE, CODE, VIEW, BUSY }
-internal enum class Request { CREATE, OPEN, RESTORE, BACKUP, RECOVER, EXPORT, IMPORT, RESELECT }
+internal enum class Route { LOADING, START, CREATE, UNLOCK, LIBRARY, PICKING, SETTINGS, UPDATES, APPEARANCE, CODE, VIEW, BUSY }
+internal enum class Request { CREATE, OPEN, MANUAL, RESTORE, BACKUP, RECOVER, EXPORT, IMPORT, RESELECT }
 internal data class Status(val title: String, val done: Long = 0, val total: Long = 0)
 internal data class Next(val task: Request, val item: String = ROOT, val folder: String = ROOT,
                          val files: List<Uri> = emptyList(), val parent: Uri? = null)
@@ -53,10 +54,18 @@ class VaultActivity : ComponentActivity() {
     internal val calculatorLocked get() = calculatorMode && !codeGate.admitted
     internal var appearance by mutableStateOf(LauncherStyle.BOX)
         private set
-    internal val crypto = VideoBox(PasswordKey { password, salt ->
+    private val kdf = PasswordKey { password, salt ->
         Argon2Kt().hash(Argon2Mode.ARGON2_ID, password, salt, 3, 65536, 4, 32).rawHashAsByteArray()
-    })
-    private var selected: Uri? = null
+    }
+    internal val crypto = VideoBox(kdf)
+    private val linkStore by lazy { VaultLinkStore(applicationContext) }
+    private var links by mutableStateOf(VaultLinks())
+    private var selected by mutableStateOf<Uri?>(null)
+    private var recoveryToken: String? = null
+    internal var unavailable by mutableStateOf(false)
+        private set
+    internal var linksFailed by mutableStateOf(false)
+        private set
     private var creatingAt: Uri? = null
     private var prompt: CancellationSignal? = null
     private var work: Job? = null
@@ -65,9 +74,7 @@ class VaultActivity : ComponentActivity() {
     private var action: Next? = null
     private var lastTick = 0L
     private var authByPassword = false
-    private var exportInProgress = false
-    private var warningOnUnlock = false
-    internal var screen by mutableStateOf(Route.START)
+    internal var screen by mutableStateOf(Route.LOADING)
         private set
     internal var vault by mutableStateOf<Vault?>(null)
         private set
@@ -88,11 +95,17 @@ class VaultActivity : ComponentActivity() {
     internal var sheet by mutableStateOf("")
     internal var focused by mutableStateOf<Entry?>(null)
     internal var selection by mutableStateOf<Set<String>?>(null)
-    internal val canEnroll get() = authByPassword && !readOnly
-    internal val hasVault get() = prefs.contains("folder")
+    internal val linked get() = selected?.let { links.find(it.documentId()) }?.let {
+        it.headerHash.isEmpty() || it.headerHash == vault?.header?.let { bytes -> sha().digest(bytes).toHexString() }
+    } == true
+    internal val canEnroll get() = authByPassword && !readOnly && linked
+    internal val hasVault get() = links.configured
+    internal val commonLogin get() = screen == Route.UNLOCK && selected == null
+    internal val manualLogin get() = action?.task == Request.MANUAL
+    internal val connecting get() = action?.task == Request.OPEN
     internal val restoring get() = action?.task == Request.RESTORE
-    private val journal get() = LocalJournal(this, checkNotNull(selected))
-    private val quick get() = QuickUnlock(this, checkNotNull(selected))
+    private val localId get() = links.localId(checkNotNull(selected))
+    private val journal get() = LocalJournal(this, localId)
 
     private val screenOff = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) { screenTurnedOff() }
@@ -121,15 +134,23 @@ class VaultActivity : ComponentActivity() {
         enableEdgeToEdge()
         appearance = launcher.current()
         if (Build.VERSION.SDK_INT >= 33) setRecentsScreenshotEnabled(false)
-        grid = prefs.getBoolean("grid", true)
         protect = prefs.getBoolean("protect", true)
-        warningOnUnlock = prefs.getBoolean("exportOpen", false)
         secureWindow(true)
         ContextCompat.registerReceiver(this, screenOff, IntentFilter(Intent.ACTION_SCREEN_OFF),
             ContextCompat.RECEIVER_NOT_EXPORTED)
-        if (hasVault) last()
+        lifecycleScope.launch {
+            try {
+                links = withContext(Dispatchers.IO) { ioLock.withLock { linkStore.load() } }
+            } catch (e: CancellationException) { throw e }
+            catch (_: Exception) {
+                linksFailed = true
+                message = "Не удалось прочитать настройки входа. Откройте папку вручную."
+            }
+            if (hasVault) login() else screen = Route.START
+        }
         setContent {
-            BackHandler(enabled = !calculatorLocked && (screen != Route.START || calculatorMode)) { back() }
+            BackHandler(enabled = !calculatorLocked && screen != Route.LOADING &&
+                (screen != Route.START || calculatorMode)) { back() }
             when {
                 // Upgrades from beta2 may already have the calculator icon but no code yet.
                 calculatorLocked && !codeGate.configured -> key(codeGate.revision) {
@@ -155,21 +176,14 @@ class VaultActivity : ComponentActivity() {
 
     internal fun toggleGrid() {
         grid = !grid
-        prefs.edit().putBoolean("grid", grid).apply()
-    }
-
-    internal fun last() {
-        val uri = prefs.getString("folder", null) ?: return
-        selected = Uri.parse(uri)
-        action = null
-        login()
+        if (selected != null) prefs.edit().putBoolean("grid-$localId", grid).apply()
     }
 
     private fun login() {
         secureWindow(true)
         screen = Route.UNLOCK
         authVersion++
-        biometric = selected != null && !restoring && quick.enabled
+        biometric = selected == null && links.biometricId != null && Build.VERSION.SDK_INT >= 28
     }
 
     internal fun legacy() {
@@ -178,15 +192,32 @@ class VaultActivity : ComponentActivity() {
     internal fun preferencesScreen() { screen = Route.SETTINGS; message = "" }
 
     internal fun updatesScreen() {
-        if (calculatorLocked || screen !in listOf(Route.START, Route.SETTINGS)) return
+        if (calculatorLocked || (!commonLogin && screen !in listOf(Route.START, Route.SETTINGS))) return
         closeAccess()
+        selected = null
         screen = Route.UPDATES
     }
 
     internal fun appearanceScreen() {
         if (screen != Route.SETTINGS || vault == null) return
+        if (codeGate.configured) { dialog("confirmAppearance"); return }
         message = ""
         screen = Route.APPEARANCE
+    }
+
+    internal suspend fun confirmLauncher(code: String): Boolean {
+        val mode = sheet
+        val token = generation
+        if (screen != Route.SETTINGS || vault == null || calculatorLocked ||
+            mode !in listOf("confirmAppearance", "confirmCode")) return false
+        if (!codeGate.checkCode(code) || generation != token || sheet != mode) return false
+        sheet = ""
+        message = ""
+        if (mode == "confirmCode") {
+            secureWindow(true)
+            screen = Route.CODE
+        } else screen = Route.APPEARANCE
+        return true
     }
 
     internal fun applyAppearance(choice: LauncherStyle) {
@@ -204,6 +235,7 @@ class VaultActivity : ComponentActivity() {
 
     internal fun editCalculatorCode() {
         if (screen !in listOf(Route.SETTINGS, Route.APPEARANCE) || vault == null || calculatorLocked) return
+        if (screen == Route.SETTINGS && codeGate.configured) { dialog("confirmCode"); return }
         secureWindow(true)
         screen = Route.CODE
     }
@@ -222,10 +254,25 @@ class VaultActivity : ComponentActivity() {
     }
 
     internal fun choose(task: Request, item: String = ROOT) {
+        if (calculatorLocked || screen == Route.LOADING) return
+        val fromSettings = vault != null && screen == Route.SETTINGS
+        if (fromSettings && links.legacy != null && task in listOf(Request.CREATE, Request.OPEN, Request.RESTORE)) {
+            message = "Для переноса настроек сначала заблокируйте хранилище и откройте его по паролю."
+            return
+        }
+        when (task) {
+            Request.CREATE, Request.OPEN, Request.RESTORE ->
+                if (linksFailed || (hasVault && !fromSettings)) return
+            Request.MANUAL -> if (!fromSettings && !unavailable && !linksFailed) return
+            Request.IMPORT, Request.RESELECT -> return
+            else -> if (vault == null || selected == null) return
+        }
         val next = Next(task, item, directory)
+        val source = selected.takeIf { task in listOf(Request.EXPORT, Request.BACKUP, Request.RECOVER) }
         closeAccess()
+        selected = source
         action = next
-        if (selected != null) login() else screen = Route.START
+        if (hasVault || selected != null) login() else screen = Route.START
         val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)
             .putExtra(Intent.EXTRA_LOCAL_ONLY, true)
             .addFlags(RW or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
@@ -242,13 +289,14 @@ class VaultActivity : ComponentActivity() {
             return
         }
         val location = tree.directory()
-        val requiresWrite = next.task !in listOf(Request.OPEN, Request.RESTORE)
+        val requiresWrite = next.task !in listOf(Request.OPEN, Request.MANUAL, Request.RESTORE)
         if (requiresWrite && (flags and RW) != RW) {
             cancelSelection()
             message = "Нет разрешения на запись в выбранную папку."
             return
         }
-        if (next.task in listOf(Request.OPEN, Request.CREATE, Request.RECOVER)) {
+        if (next.task in listOf(Request.OPEN, Request.CREATE, Request.RECOVER) ||
+            (next.task == Request.MANUAL && links.find(location.documentId()) != null)) {
             try {
                 contentResolver.takePersistableUriPermission(tree, flags and RW)
             } catch (_: SecurityException) {
@@ -257,9 +305,8 @@ class VaultActivity : ComponentActivity() {
         }
         when (next.task) {
             Request.CREATE -> { creatingAt = location; action = null; screen = Route.CREATE; authVersion++ }
-            Request.OPEN, Request.RESTORE -> {
+            Request.OPEN, Request.MANUAL, Request.RESTORE -> {
                 selected = location
-                if (next.task == Request.OPEN) action = null
                 login()
             }
             else -> { action = next.copy(parent = location); login() }
@@ -267,8 +314,7 @@ class VaultActivity : ComponentActivity() {
     }
 
     private fun cancelSelection() {
-        action = null
-        if (selected == null) screen = Route.START else login()
+        home()
         message = "Выбор отменён."
     }
 
@@ -318,6 +364,7 @@ class VaultActivity : ComponentActivity() {
     }
 
     private fun failure(error: Throwable) = when (error) {
+        is MissingVolume -> "Накопитель недоступен. Подключите его или откройте папку вручную."
         is ActionError -> error.reason
         is FolderUnavailable, is SecurityException -> "Нет доступа к папке. Подключите накопитель или откройте папку снова."
         is GeneralSecurityException -> "Неверный пароль или повреждённые данные."
@@ -369,7 +416,10 @@ class VaultActivity : ComponentActivity() {
                         items = vault!!.entries
                         screen = Route.LIBRARY
                     } else if (previous == Route.CREATE) screen = Route.CREATE
-                    else if (previous == Route.UNLOCK && vault == null) login()
+                    else if (previous == Route.UNLOCK && vault == null) {
+                        unavailable = e is MissingVolume
+                        login()
+                    }
                     else lock()
                     message = failure(e)
                 }
@@ -381,31 +431,70 @@ class VaultActivity : ComponentActivity() {
         }
     }
 
+    // Called only under ioLock. Never replace an unreadable directory with an empty one.
+    private fun saveLinks(updated: VaultLinks) {
+        if (links === updated) return
+        demand(!linksFailed, "Настройки входа недоступны.")
+        try { linkStore.save(updated) }
+        catch (_: Exception) { throw ActionError("Не удалось сохранить настройки входа. Файлы в папке сохранены.") }
+        links = updated
+    }
+
+    private fun connect(v: Vault, token: String) {
+        val uri = (v.disk as FolderDisk).folder
+        val candidate = VaultLink(uri.documentId(), uri.toString(), links.localId(uri), token,
+            sha().digest(v.header).toHexString())
+        saveLinks(links.connect(candidate))
+    }
+
     internal fun authenticate(text: String) {
-        if (text.isEmpty() || calculatorLocked) return
+        if (text.isEmpty() || calculatorLocked || screen !in listOf(Route.CREATE, Route.UNLOCK)) return
         val creating = screen == Route.CREATE
-        val uri = if (creating) creatingAt else selected
-        if (uri == null) return
+        val explicit = if (creating) creatingAt ?: return else selected
+        val request = action?.task
+        unavailable = false
         val password = Normalizer.normalize(text, Normalizer.Form.NFC).toByteArray()
+        var restoreSelector: String? = null
         task(if (creating) "Создание хранилища" else "Открытие хранилища", { check, _ ->
             try {
                 check()
-                if (creating) Vault.create(FolderDisk.fresh(this, uri), crypto, password)
-                else Vault.unlock(FolderDisk(this, uri), crypto, password)
+                val token = links.token(kdf, password)
+                check()
+                val v = when {
+                    explicit == null -> links.unlock(token, password, crypto) { FolderDisk(this, it.address.toUri()) }
+                    creating -> Vault.create(FolderDisk.fresh(this, explicit), crypto, password)
+                    else -> Vault.unlock(FolderDisk(this, explicit), crypto, password)
+                }
+                try {
+                    check()
+                    if (request == Request.RECOVER) restoreSelector = token
+                    val refreshGrant = request == Request.MANUAL && explicit != null &&
+                        links.find(explicit.documentId())?.token == token
+                    if (!v.backup && !v.recovery && !linksFailed &&
+                        (creating || request == Request.OPEN || refreshGrant ||
+                            (explicit == null && links.legacy != null))) connect(v, token)
+                    v
+                } catch (e: Throwable) { v.close(); throw e }
             } finally { password.fill(0) }
-        }) { opened(it, true) }
+        }) {
+            recoveryToken = restoreSelector
+            opened(it, true)
+        }
     }
 
     internal fun biometrics() {
-        if (calculatorLocked || Build.VERSION.SDK_INT < 28 || selected == null || prompt != null) return
+        if (calculatorLocked || Build.VERSION.SDK_INT < 28 || prompt != null) return
         val enrolling = vault
-        if (enrolling != null && !canEnroll) return
-        val uri = selected!!
+        if (enrolling != null && (!canEnroll || screen != Route.SETTINGS)) return
+        if (enrolling == null && !commonLogin) return
+        val link = if (enrolling != null) links.find(checkNotNull(selected).documentId()) else links.biometric
+        if (link == null) return
+        val uri = link.address.toUri()
         val token = generation
         val signal = CancellationSignal()
         prompt = signal
         try {
-            quick.request(this, signal, enrolling) { header, key, error ->
+            QuickUnlock(this, link.localId).request(this, signal, enrolling) { header, key, error ->
                 if (generation != token || signal.isCanceled) { key?.fill(0); return@request }
                 prompt = null
                 if (error != null) message = error
@@ -414,10 +503,7 @@ class VaultActivity : ComponentActivity() {
                         try { Vault.openKey(FolderDisk(this, uri), header, crypto, key.clone()) }
                         finally { key.fill(0) }
                     }) { opened(it, false) }
-                } else {
-                    biometric = quick.enabled
-                    message = "Быстрый вход подключён на этом телефоне."
-                }
+                } else setBiometric(link.localId)
             }
         } catch (_: Exception) {
             prompt = null
@@ -425,10 +511,42 @@ class VaultActivity : ComponentActivity() {
         }
     }
 
+    private fun setBiometric(id: String?) {
+        val previous = links.biometricId
+        task("Настройка входа", { check, _ ->
+            check()
+            saveLinks(links.designate(id))
+            if (previous != null && previous != id) runCatching { QuickUnlock(this, previous).disable() }
+        }) {
+            biometric = id != null
+            screen = Route.SETTINGS
+            message = if (biometric) "Вход по биометрии подключён." else "Вход по биометрии отключён."
+        }
+    }
+
     internal fun disableQuick() {
-        runCatching { quick.disable() }
-        biometric = quick.enabled
-        message = if (biometric) "Не удалось отключить вход." else "Быстрый вход отключён."
+        if (vault != null && linked && links.biometricId == localId) setBiometric(null)
+    }
+
+    internal fun forgetCurrent(text: String) {
+        val v = vault ?: return
+        if (text.isEmpty() || !linked || screen != Route.SETTINGS || sheet != "forget") return
+        val id = localId
+        val password = Normalizer.normalize(text, Normalizer.Form.NFC).toByteArray()
+        task("Отключение входа", { check, _ ->
+            try {
+                check()
+                try { v.confirmPassword(crypto, password) }
+                catch (_: GeneralSecurityException) { throw ActionError("Неверный пароль. Вход по паролю сохранён.") }
+                check()
+                val assigned = links.biometricId == id
+                saveLinks(links.forget(id))
+                if (assigned) runCatching { QuickUnlock(this, id).disable() }
+            } finally { password.fill(0) }
+        }) {
+            home()
+            message = "Привязка удалена. Файлы остались в папке."
+        }
     }
 
     private fun opened(v: Vault, password: Boolean) {
@@ -438,8 +556,11 @@ class VaultActivity : ComponentActivity() {
         creatingAt = null
         display(v)
         authByPassword = password
-        biometric = quick.enabled
-        if (!readOnly) prefs.edit().putString("folder", uri.toString()).apply()
+        biometric = linked && links.biometricId == localId
+        grid = prefs.getBoolean("grid-$localId", true)
+        if (!readOnly && !linked && !manualLogin) {
+            message = "Вход по паролю для этой папки не настроен. Открывайте её вручную."
+        }
         val next = action
         action = null
         directory = next?.folder?.takeIf { f -> items.any { it.id == f && it.folder } } ?: ROOT
@@ -453,10 +574,9 @@ class VaultActivity : ComponentActivity() {
                 } else b
             }
         } catch (_: Exception) { message = "Журнал прерванного импорта не читается."; null }
-        if (warningOnUnlock) {
+        if (prefs.getBoolean("exportOpen-$localId", false)) {
             message = "Прерван экспорт. Проверьте, не осталась ли открытая копия в папке назначения."
-            warningOnUnlock = false
-            prefs.edit().remove("exportOpen").apply()
+            prefs.edit().remove("exportOpen-$localId").apply()
         }
         if (v.recovery) message = "Повреждена последняя версия. Открыта предыдущая только для чтения."
         when (next?.task) {
@@ -598,13 +718,13 @@ class VaultActivity : ComponentActivity() {
     private fun export(entry: Entry, parent: Uri) {
         val v = vault ?: return
         val location = checkNotNull(selected)
-        exportInProgress = true
+        val warningKey = "exportOpen-$localId"
         task("Экспорт", { check, tick ->
             demand(!overlaps(location, parent), "Для экспорта выберите отдельную папку вне хранилища.")
             check()
             v.reader(entry).use { it.verify(check) { pos -> tick("Проверка файла", pos, entry.size) } }
             check()
-            prefs.edit().putBoolean("exportOpen", true).commit()
+            prefs.edit().putBoolean(warningKey, true).commit()
             val created = Docs.createDocument(contentResolver, parent, entry.mime, entry.name)
                 ?: throw IOException()
             try {
@@ -613,17 +733,16 @@ class VaultActivity : ComponentActivity() {
                     fingerprint(stream, check) { tick("Проверка экспорта", it, entry.size) }
                 }
                 checkBox(entry.same(copy))
-                prefs.edit().remove("exportOpen").apply()
+                prefs.edit().remove(warningKey).apply()
                 sourceInfo(created).first
             } catch (e: Throwable) {
                 val removed = runCatching { Docs.deleteDocument(contentResolver, created) }.getOrDefault(false)
-                if (removed) prefs.edit().remove("exportOpen").apply()
+                if (removed) prefs.edit().remove(warningKey).apply()
                 if (e is CancellationException) throw e
                 throw ActionError(if (removed) "Экспорт прерван. Неполная копия удалена."
                     else "Экспорт не удался. В папке могла остаться открытая копия.")
             }
         }) {
-            exportInProgress = false
             screen = Route.LIBRARY
             message = "Открытая копия проверена · $it"
         }
@@ -632,10 +751,16 @@ class VaultActivity : ComponentActivity() {
     private fun duplicate(parent: Uri, backup: Boolean) {
         val v = vault ?: return
         val location = checkNotNull(selected)
+        val selector = recoveryToken
+        recoveryToken = null
         task(if (backup) "Резервное копирование" else "Восстановление", { check, tick ->
             demand(!overlaps(location, parent), "Выберите отдельную папку. Исходное хранилище и копия не должны пересекаться.")
             val out = FolderDisk.fresh(this, parent, backup)
             val copy = v.duplicate(out, crypto, backup, check) { n, total -> tick("Копирование и проверка", n, total) }
+            if (!backup && selector != null && !linksFailed) {
+                try { check(); connect(copy, selector) }
+                catch (e: Throwable) { copy.close(); throw e }
+            }
             copy
         }) { copy ->
             val uri = (copy.disk as FolderDisk).folder
@@ -647,7 +772,8 @@ class VaultActivity : ComponentActivity() {
             } else {
                 v.close()
                 opened(copy, false)
-                message = "Открыта восстановленная коллекция · $label. Исходные папки сохранены."
+                message = "Открыта восстановленная коллекция · $label. Исходные папки сохранены." +
+                    if (linked) "" else " Для повторного входа откройте папку вручную."
             }
         }
     }
@@ -762,8 +888,8 @@ class VaultActivity : ComponentActivity() {
         prompt = null
         secureWindow(true)
         work?.cancel(); work = null
-        if (exportInProgress) warningOnUnlock = true
-        exportInProgress = false
+        unavailable = false
+        recoveryToken = null
         vault?.close()
         vault = null
         releasePlayer()
@@ -779,15 +905,14 @@ class VaultActivity : ComponentActivity() {
 
     internal fun lock() {
         if (calculatorMode || screen == Route.CODE) codeGate.reset()
-        closeAccess()
-        if (selected != null) login() else screen = Route.START
+        home()
     }
 
     internal fun home() {
         closeAccess()
         selected = null
         creatingAt = null
-        screen = Route.START
+        if (hasVault) login() else screen = Route.START
     }
 
     internal fun back() {
@@ -797,7 +922,8 @@ class VaultActivity : ComponentActivity() {
                 secureWindow(protect)
                 if (calculatorMode) preferencesScreen() else screen = Route.APPEARANCE
             }
-            calculatorMode && screen in listOf(Route.START, Route.UNLOCK) -> lock()
+            calculatorMode && (screen == Route.START || commonLogin) -> lock()
+            commonLogin -> moveTaskToBack(true)
             sheet.isNotEmpty() -> {
                 if (sheet == "mode") { action = null; selectedCount = 0 }
                 sheet = ""; focused = null
@@ -808,11 +934,12 @@ class VaultActivity : ComponentActivity() {
             screen == Route.APPEARANCE -> preferencesScreen()
             screen == Route.UPDATES -> {
                 updater.cancel()
-                if (selected != null) login() else home()
+                home()
             }
             screen == Route.SETTINGS -> go(directory)
             screen == Route.LIBRARY && directory != ROOT -> go(items.firstOrNull { it.id == directory }?.parent ?: ROOT)
-            screen in listOf(Route.LIBRARY, Route.PICKING, Route.BUSY) -> lock()
+            screen == Route.LIBRARY -> home()
+            screen in listOf(Route.PICKING, Route.BUSY) -> lock()
             else -> home()
         }
     }
@@ -820,13 +947,17 @@ class VaultActivity : ComponentActivity() {
     internal fun screenTurnedOff() {
         if (screen != Route.PICKING) return securePause()
         val pending = action
+        val source = selected
         lock()
+        selected = source
         action = pending
+        if (source != null) login()
     }
 
     private fun securePause() {
         // The picker takes focus and pauses us. The vault UI stays hidden until its result.
         if (screen == Route.PICKING) return
+        unavailable = false
         if (vault != null || screen == Route.BUSY) lock()
         else {
             authVersion++

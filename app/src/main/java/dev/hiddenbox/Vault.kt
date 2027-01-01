@@ -115,6 +115,15 @@ internal class Vault private constructor(
     internal val aead get() = secret ?: throw SessionClosed()
     fun checkOpen() { if (secret == null) throw SessionClosed() }
     fun localSecret(): ByteArray { checkOpen(); return master.clone() }
+    fun confirmPassword(crypto: VideoBox, password: ByteArray) {
+        checkOpen()
+        val prefix = header.copyOf(24)
+        val key = crypto.wrappingKey(password, prefix).decrypt(header.copyOfRange(24, header.size), prefix)
+        try {
+            checkOpen()
+            checkBox(MessageDigest.isEqual(key, master))
+        } finally { key.fill(0) }
+    }
     override fun close() { secret = null; master.fill(0) }
 
     var entries: List<Entry> = emptyList()
