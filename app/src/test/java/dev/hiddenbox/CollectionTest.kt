@@ -92,7 +92,7 @@ class CollectionTest {
         val empty = add("empty", byteArrayOf(), a.id)
         vault.reader(empty).use { it.verify({}, {}) }
         val f = add("data", byteArrayOf(12,34), b.id)
-        assertTrue(vault.delete(a.id))
+        assertTrue(vault.delete(setOf(a.id)))
         assertTrue(Vault.unlock(disk, crypto, password).entries.isEmpty())
         assertFalse(f.parts.single() in disk.names())
     }
@@ -103,7 +103,7 @@ class CollectionTest {
         vault.duplicate(dest,crypto,true,{}, { _, _ -> }).close()
         val copy = Vault.unlock(dest, crypto, password)
         assertTrue(copy.backup)
-        assertThrows(ActionError::class.java) { copy.delete(file.id) }
+        assertThrows(ActionError::class.java) { copy.delete(setOf(file.id)) }
         val output = TestDisk(temp.newFolder())
         copy.duplicate(output, crypto, false, {}, { _, _ -> }).close()
         val restored = Vault.unlock(output,crypto,password)
@@ -115,6 +115,75 @@ class CollectionTest {
         assertThrows(IOException::class.java) { copy.duplicate(bad,crypto,false,{}, { _, _ -> }) }
         assertFalse(bad.names().any { it.startsWith("s-") })
         assertEquals("archive",vault.entries.single().name)
+    }
+
+    @Test fun deleteSelectionIncludesNestedContentAndPreviewOnlyOnce() {
+        vault.mkdir(ROOT, "folder")
+        val folder = vault.entries.single()
+        vault.mkdir(folder.id, "child")
+        val child = vault.entries.last()
+        val photo = vault.receive(Batch(listOf("uri"), child.id, false), journal, "photo", "image/png",
+            { byteArrayOf(1, 2).inputStream() }, {}, tick) { _, _ -> byteArrayOf(3) }
+        val note = add("note", byteArrayOf(4))
+        val keep = add("photo", byteArrayOf(5))
+        val ids = setOf(folder.id, photo.id, note.id)
+        val targets = vault.deletionTargets(ids)
+        assertEquals(4, targets.size)
+        assertEquals(3L, targets.sumOf { it.size })
+        assertTrue(photo.preview.isNotEmpty())
+        assertTrue(vault.delete(ids))
+        assertTrue((photo.objects + note.objects).none { it in disk.names() })
+        fun verifyRemaining(recovery: Boolean) {
+            Vault.unlock(disk, crypto, password).use { reopened ->
+                assertEquals(recovery, reopened.recovery)
+                assertEquals(keep.id, reopened.entries.single().id)
+                reopened.reader(reopened.entries.single()).use { it.verify({}, {}) }
+            }
+        }
+        verifyRemaining(false)
+        disk.dir.resolve(disk.names().filter { it.startsWith("s-") }.max()).writeBytes(byteArrayOf(0))
+        verifyRemaining(true)
+    }
+
+    @Test fun invalidSelectionOrPendingImportLeavesEntireVaultIntact() {
+        vault.mkdir(ROOT, "parent")
+        val parent = vault.entries.single()
+        vault.mkdir(parent.id, "pending")
+        val child = vault.entries.last()
+        val file = add("note", byteArrayOf(1))
+        val before = disk.names()
+        for (ids in listOf(emptySet(), setOf(ROOT), setOf(file.id, newId()))) {
+            assertThrows(ActionError::class.java) { vault.delete(ids) }
+        }
+        assertThrows(ActionError::class.java) { vault.delete(setOf(parent.id, file.id), child.id) }
+        assertEquals(before, disk.names())
+        assertEquals(3, vault.entries.size)
+    }
+
+    @Test fun staleDeleteCannotRemoveNewChildren() {
+        vault.mkdir(ROOT, "dir")
+        val folder = vault.entries.single()
+        val stale = Vault.unlock(disk, crypto, password)
+        val child = add("later", byteArrayOf(2), folder.id)
+        assertThrows(ActionError::class.java) { stale.delete(setOf(folder.id)) }
+        vault.requirePublished(child)
+    }
+
+    @Test fun providerFailureReportsUnremovedDataAndContinuesCleanup() {
+        val first = add("one", byteArrayOf(1))
+        val second = add("two", byteArrayOf(2))
+        val storage = object : Bucket by disk {
+            override fun remove(name: String) {
+                if (name in first.parts) throw SecurityException()
+                disk.remove(name)
+            }
+        }
+        Vault.unlock(storage, crypto, password).use {
+            assertFalse(it.delete(setOf(first.id, second.id)))
+        }
+        assertTrue(first.parts.single() in disk.names())
+        assertFalse(second.parts.single() in disk.names())
+        Vault.unlock(disk, crypto, password).use { assertTrue(it.entries.isEmpty()) }
     }
 
     @Test fun brokenPublishedIndexOrMissingPartCannotAuthorizeSourceDeletion() {

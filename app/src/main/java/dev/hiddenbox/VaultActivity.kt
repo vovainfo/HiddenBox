@@ -87,6 +87,7 @@ class VaultActivity : ComponentActivity() {
     internal var authVersion by mutableIntStateOf(0)
     internal var sheet by mutableStateOf("")
     internal var focused by mutableStateOf<Entry?>(null)
+    internal var selection by mutableStateOf<Set<String>?>(null)
     internal val canEnroll get() = authByPassword && !readOnly
     internal val hasVault get() = prefs.contains("folder")
     internal val restoring get() = action?.task == Request.RESTORE
@@ -309,6 +310,7 @@ class VaultActivity : ComponentActivity() {
         if (work?.isActive == true) return
         val token = ++generation
         val previous = screen
+        selection = null
         message = ""; sheet = ""; focused = null
         progress = Status(title)
         screen = Route.BUSY
@@ -633,6 +635,35 @@ class VaultActivity : ComponentActivity() {
         }
     }
 
+    internal fun toggleSelected(entry: Entry) {
+        if (readOnly || screen != Route.LIBRARY || sheet.isNotEmpty()) return
+        val ids = selection.orEmpty()
+        selection = if (entry.id in ids) ids - entry.id else ids + entry.id
+    }
+
+    internal val deleteIds get() = focused?.let { setOf(it.id) } ?: selection.orEmpty()
+
+    internal fun confirmDelete() {
+        val v = vault ?: return
+        if (readOnly || sheet != "delete" || screen !in listOf(Route.LIBRARY, Route.VIEW)) return
+        val ids = deleteIds
+        if (ids.isEmpty()) return
+        val pending = retry?.folder
+        releasePlayer()
+        now = null
+        val before = items.size
+        task("Удаление из хранилища", { check, _ ->
+            check()
+            v.delete(ids, pending)
+        }) { complete ->
+            items = v.entries
+            if (directory != ROOT && items.none { it.id == directory }) directory = ROOT
+            screen = Route.LIBRARY
+            message = if (complete) "Удалено объектов: ${before - items.size}"
+                else "Записи удалены. Часть зашифрованных данных осталась на накопителе."
+        }
+    }
+
     internal fun go(folder: String) {
         directory = folder
         message = ""; sheet = ""; focused = null
@@ -711,6 +742,7 @@ class VaultActivity : ComponentActivity() {
         vault = null
         releasePlayer()
         items = emptyList()
+        selection = null
         retry = null
         authByPassword = false
         directory = ROOT
@@ -741,6 +773,7 @@ class VaultActivity : ComponentActivity() {
             }
             calculatorMode && screen in listOf(Route.START, Route.UNLOCK) -> lock()
             sheet.isNotEmpty() -> { if (sheet == "mode") action = null; sheet = ""; focused = null }
+            screen == Route.LIBRARY && selection != null -> selection = null
             fullscreen -> full(false)
             screen == Route.VIEW -> { releasePlayer(); now = null; go(directory) }
             screen == Route.APPEARANCE -> preferencesScreen()

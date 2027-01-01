@@ -63,6 +63,7 @@ private enum class ShapeIcon(val svg: String) {
     Search("M17 10A7 7 0 1 1 3 10A7 7 0 1 1 17 10 M15 15L21 21"),
     Arrow("M9 6L15 12L9 18"),
     More("M12 5V5.5 M12 12V12.5 M12 19V19.5"),
+    Trash("M3 6H21 M9 6V3H15V6 M5 6L6.5 21H17.5L19 6 M10 10V17 M14 10V17"),
     Down("M12 3V16 M6 10L12 16L18 10 M4 17V21H20V17"),
     Close("M6 6L18 18 M6 18L18 6"),
     Check("M4 12L10 18L21 6")
@@ -87,7 +88,7 @@ private fun VaultActivity.Sheet() {
                 "mkdir" -> "Новая папка"
                 "rename" -> "Переименовать"
                 "move" -> "Куда переместить?"
-                "delete" -> "Удалить из коллекции?"
+                "delete" -> "Удалить из хранилища?"
                 "export" -> "Экспорт файла"
                 "capture" -> "Разрешить захват?"
                 "backup" -> "Резервная копия"
@@ -131,7 +132,11 @@ private fun VaultActivity.Sheet() {
                         Option(ShapeIcon.Folder, "Переместить") { dialog("move", file) }
                     }
                     if (!file.folder) Option(ShapeIcon.Down, "Экспортировать") { dialog("export", file) }
-                    if (!readOnly) TextButton(onClick = { dialog("delete", file) }) { Text("Удалить", color = Scheme.error) }
+                    if (!readOnly) TextButton({ dialog("delete", file) }, Modifier.fillMaxWidth()) {
+                        Mark(ShapeIcon.Trash, Scheme.error)
+                        Spacer(Modifier.width(8.dp))
+                        Text("Удалить из хранилища", color = Scheme.error)
+                    }
                 }
                 "mkdir", "rename" -> {
                     var name by remember(mode) { mutableStateOf(file?.name.orEmpty()) }
@@ -160,14 +165,23 @@ private fun VaultActivity.Sheet() {
                     }
                     Action("Переместить сюда", to != file.parent) { change { edit(file.id, to, file.name); "Перемещено" } }
                 }
-                "delete" -> if (file != null) {
-                    val count = v.descendants(file.id).size
-                    Hint("«${file.name}» · объектов: $count. Корзины нет. Ранее созданные копии сохранятся.")
-                    Button(onClick = { change {
-                        if (delete(file.id)) "Удалено объектов: $count"
-                        else "Записи удалены. Часть зашифрованных данных осталась на накопителе."
-                    } }, colors = ButtonDefaults.buttonColors(containerColor = Scheme.error, contentColor = Ink),
-                        modifier = Modifier.fillMaxWidth()) { Text("Удалить") }
+                "delete" -> if (!readOnly && deleteIds.isNotEmpty()) {
+                    val ids = deleteIds
+                    val targets = remember(v, ids) { v.deletionTargets(ids) }
+                    val folders = targets.count { it.folder }
+                    val blocked = targets.any { it.id == retry?.folder }
+                    Text(targets.asSequence().filter { it.id in ids }.joinToString("\n", limit = 4,
+                        truncated = "…") { "«${it.name}»" }, maxLines = 6, overflow = TextOverflow.Ellipsis)
+                    Text("Файлов: ${targets.size - folders} · Папок: $folders · ${bytesText(targets.sumOf { it.size })}")
+                    if (blocked) {
+                        Hint("В одну из папок идёт импорт. Сначала завершите его или отмените.")
+                    } else {
+                        if (folders > 0) Hint("Папки будут удалены со всем содержимым, включая вложенные файлы.")
+                        Hint("Корзины нет. Оригиналы вне хранилища и резервные копии сохранятся.")
+                        Button(onClick = { confirmDelete() },
+                            colors = ButtonDefaults.buttonColors(containerColor = Scheme.error, contentColor = Ink),
+                            modifier = Modifier.fillMaxWidth()) { Text("Удалить навсегда") }
+                    }
                 }
                 "export" -> if (file != null) {
                     Hint("«${file.name}» будет доступен вне HiddenBox без пароля. Выберите папку для открытой копии, затем подтвердите вход.")
@@ -184,7 +198,9 @@ private fun VaultActivity.Sheet() {
                     Action("Разрешить снимки и запись") { toggleShield(); back() }
                 }
             }
-            TextButton({ back() }, modifier = Modifier.fillMaxWidth()) { Text(if (mode == "results") "Закрыть" else "Назад") }
+            TextButton({ back() }, modifier = Modifier.fillMaxWidth()) {
+                Text(when (mode) { "results" -> "Закрыть"; "delete" -> "Отмена"; else -> "Назад" })
+            }
         }
     }
 }
@@ -250,6 +266,10 @@ private fun VaultActivity.Viewer() {
             Tool(ShapeIcon.Back, "Назад") { back() }
             Text(entry.name, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
             Tool(ShapeIcon.Down, "Экспорт") { exo?.pause(); dialog("export", entry) }
+            if (!readOnly) Tool(ShapeIcon.Trash, "Удалить из хранилища", Scheme.error) {
+                exo?.pause()
+                dialog("delete", entry)
+            }
             Tool(ShapeIcon.Lock, "Заблокировать") { lock() }
         }
         if (!fullscreen) Note()
@@ -612,14 +632,25 @@ private fun Preview(v: Vault, entry: Entry, modifier: Modifier, small: Boolean) 
 @Composable
 private fun VaultActivity.FileItem(entry: Entry, details: String) {
     val v = vault ?: return
-    val mod = Modifier.fillMaxWidth().clip(Round).background(Panel).clickable { open(entry) }
+    val selecting = selection != null
+    val marked = entry.id in selection.orEmpty()
+    val mod = Modifier.fillMaxWidth().clip(Round)
+        .background(if (marked) Color(0xFF16332F) else Panel)
+        .then(if (marked) Modifier.border(1.dp, Mint, Round) else Modifier)
+        .combinedClickable(
+            onLongClickLabel = "Выбрать",
+            onLongClick = if (readOnly) null else ({ toggleSelected(entry) }),
+            onClick = { if (selecting) toggleSelected(entry) else open(entry) }
+        )
     @Composable fun RowScope.label() {
         Column(Modifier.weight(1f)) {
             Text(entry.name, fontSize = 15.sp, lineHeight = 19.sp, fontWeight = FontWeight.Medium,
                 maxLines = if (grid) 2 else 1, overflow = TextOverflow.Ellipsis)
             Text(details, fontSize = 12.sp, color = Muted, lineHeight = 18.sp)
         }
-        Tool(ShapeIcon.More, "Действия · " + entry.name, Muted) { dialog("item", entry) }
+        if (selecting) Checkbox(marked, onCheckedChange = { toggleSelected(entry) },
+            modifier = Modifier.semantics { contentDescription = "Выбрать · " + entry.name })
+        else Tool(ShapeIcon.More, "Действия · " + entry.name, Muted) { dialog("item", entry) }
     }
     if (grid) Column(mod.padding(8.dp)) {
         Preview(v, entry, Modifier.fillMaxWidth().aspectRatio(1.55f), false)
@@ -644,17 +675,28 @@ private fun VaultActivity.Library() {
         found.sortedWith(if (newest) sort.thenByDescending { it.modified } else sort.thenBy { it.name.lowercase() })
     }
     val counts = remember(items) { items.groupingBy { it.parent }.eachCount() }
+    val marked = selection
     Column(Modifier.fillMaxSize().padding(horizontal = 18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Row(Modifier.fillMaxWidth().padding(top = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-            if (parent == null) Brand(Modifier.weight(1f)) else {
-                Tool(ShapeIcon.Back, "Выше") { back() }
-                Spacer(Modifier.weight(1f))
+            if (marked != null) {
+                Tool(ShapeIcon.Close, "Отменить выбор") { selection = null }
+                Text("Выбрано: ${marked.size}", Modifier.weight(1f), fontWeight = FontWeight.SemiBold)
+                TextButton({ selection = if (marked.size == listing.size) emptySet()
+                    else listing.mapTo(mutableSetOf()) { it.id } }) {
+                    Text(if (marked.size == listing.size) "Снять все" else "Выбрать все")
+                }
+            } else {
+                if (parent == null) Brand(Modifier.weight(1f)) else {
+                    Tool(ShapeIcon.Back, "Выше") { back() }
+                    Spacer(Modifier.weight(1f))
+                }
+                if (!readOnly && listing.isNotEmpty()) TextButton({ selection = emptySet() }) { Text("Выбрать") }
+                Tool(ShapeIcon.Search, "Поиск") { searching = !searching; query = "" }
+                Tool(ShapeIcon.Adjust, "Настройки") { preferencesScreen() }
             }
-            Tool(ShapeIcon.Search, "Поиск") { searching = !searching; query = "" }
-            Tool(ShapeIcon.Adjust, "Настройки") { preferencesScreen() }
             Tool(ShapeIcon.Lock, "Заблокировать") { lock() }
         }
-        if (searching) OutlinedTextField(query, { query = it }, Modifier.fillMaxWidth(), singleLine = true,
+        if (searching && marked == null) OutlinedTextField(query, { query = it }, Modifier.fillMaxWidth(), singleLine = true,
             placeholder = { Text("Поиск во всех папках") }, shape = Round,
             trailingIcon = { Tool(ShapeIcon.Close, "Сбросить") { searching = false; query = "" } })
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -667,7 +709,7 @@ private fun VaultActivity.Library() {
             Tool(if (grid) ShapeIcon.List else ShapeIcon.Grid, "Изменить вид") { toggleGrid() }
         }
         Note()
-        if (retry != null) Option(ShapeIcon.Arrow, "Продолжить импорт", "Осталось файлов: " + retry!!.sources.size) { dialog("resume") }
+        if (retry != null && marked == null) Option(ShapeIcon.Arrow, "Продолжить импорт", "Осталось файлов: " + retry!!.sources.size) { dialog("resume") }
         val v = vault
         if (listing.isEmpty()) Column(Modifier.fillMaxWidth().weight(1f).verticalScroll(rememberScrollState()),
             horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
@@ -687,6 +729,14 @@ private fun VaultActivity.Library() {
         }
         if (readOnly) {
             Action(if (v?.recovery == true) "Сохранить исправную версию" else "Восстановить в новую папку") { dialog("recover") }
+        } else if (marked != null) {
+            Button({ dialog("delete") }, enabled = marked.isNotEmpty(), shape = Round,
+                colors = ButtonDefaults.buttonColors(containerColor = Scheme.error, contentColor = Ink),
+                modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp)) {
+                Mark(ShapeIcon.Trash, LocalContentColor.current)
+                Spacer(Modifier.width(8.dp))
+                Text("Удалить выбранное")
+            }
         } else Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             OutlinedIconButton({ dialog("mkdir") }, Modifier.size(56.dp), shape = Round) {
                 Box(Modifier.semantics { contentDescription = "Новая папка" }) { Mark(ShapeIcon.NewFolder) }

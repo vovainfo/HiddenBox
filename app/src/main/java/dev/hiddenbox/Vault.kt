@@ -260,11 +260,15 @@ internal class Vault private constructor(
         commit(entries + Entry(newId(), parent, name, ""))
     }
 
-    fun descendants(id: String): Set<String> {
+    fun descendants(id: String): Set<String> = descendants(setOf(id))
+
+    private fun descendants(ids: Set<String>): Set<String> {
         val tree = entries.groupBy { it.parent }
-        val result = mutableSetOf(id)
-        fun walk(key: String) { tree[key]?.forEach { if (result.add(it.id)) walk(it.id) } }
-        walk(id)
+        val result = mutableSetOf<String>()
+        fun walk(key: String) {
+            if (result.add(key)) tree[key]?.forEach { walk(it.id) }
+        }
+        ids.forEach { walk(it) }
         return result
     }
 
@@ -275,16 +279,28 @@ internal class Vault private constructor(
         commit(entries.map { if (it.id == id) entry.copy(name = name, parent = parent) else it })
     }
 
-    fun delete(id: String): Boolean {
-        val ids = descendants(id)
-        val removed = entries.filter { it.id in ids }
-        checkBox(removed.isNotEmpty())
-        commit(entries.filterNot { it.id in ids })
+    fun deletionTargets(ids: Set<String>): List<Entry> {
+        writable()
+        demand(ids.isNotEmpty() && ROOT !in ids && entries.count { it.id in ids } == ids.size,
+            "Выбор изменился. Выберите файлы заново.")
+        val all = descendants(ids)
+        return entries.filter { it.id in all }
+    }
+
+    fun delete(ids: Set<String>, pendingFolder: String? = null): Boolean {
+        val removed = deletionTargets(ids)
+        val all = removed.mapTo(hashSetOf()) { it.id }
+        demand(pendingFolder !in all, "Сначала завершите или отмените импорт в эту папку.")
+        // Both the current and fallback catalogs must exclude the whole selection
+        // before removing any encrypted content or thumbnails.
+        commit(entries.filterNot { it.id in all })
         commit(entries)
         var complete = true
-        removed.flatMap { it.objects }.forEach {
+        for (entry in removed) for (name in entry.objects) {
             checkOpen()
-            try { disk.remove(it) } catch (_: IOException) { complete = false }
+            try { disk.remove(name) }
+            catch (_: IOException) { complete = false }
+            catch (_: SecurityException) { complete = false }
         }
         return complete
     }

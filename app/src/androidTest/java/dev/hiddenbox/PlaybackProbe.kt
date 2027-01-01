@@ -26,6 +26,8 @@ import java.util.Random
 class PlaybackProbe : Instrumentation() {
     private var safFolder: String? = null
     private var collection = false
+    private var deletion = false
+    private var deletionModel = false
     private var pickerOnly = false
     private var launcherProbe: String? = null
 
@@ -33,6 +35,8 @@ class PlaybackProbe : Instrumentation() {
         super.onCreate(arguments)
         pickerOnly = arguments?.getString("picker") == "true"
         collection = arguments?.getString("collection") == "true"
+        deletionModel = arguments?.getString("deletion") == "model"
+        deletion = deletionModel || arguments?.getString("deletion") == "true"
         safFolder = arguments?.getString("saf")
         launcherProbe = arguments?.getString("launcher")
         start()
@@ -209,7 +213,8 @@ class PlaybackProbe : Instrumentation() {
                 else checkLauncher(it)
                 return@runCatching
             }
-            if (collection) {
+            if (collection || deletion) {
+                if (deletion) check(safFolder == null)
                 checkCollection(root)
                 return@runCatching
             }
@@ -294,7 +299,7 @@ class PlaybackProbe : Instrumentation() {
         val error = result.exceptionOrNull()
         finish(if (error == null) Activity.RESULT_OK else Activity.RESULT_CANCELED,
             Bundle().apply {
-                val name = if (launcherProbe != null) "launcher" else if (collection) "collection" else if (pickerOnly) "picker" else "playback"
+                val name = if (launcherProbe != null) "launcher" else if (deletion) "deletion" else if (collection) "collection" else if (pickerOnly) "picker" else "playback"
                 putString("stream", error?.stackTraceToString() ?: "\nPASS: $name probe\n")
             })
     }
@@ -332,6 +337,17 @@ class PlaybackProbe : Instrumentation() {
             check(targetContext.getSharedPreferences("collection", Activity.MODE_PRIVATE).edit()
                 .putString("folder", "content://probe/test-collection").commit())
         }
+        fun storage(name: String): Bucket {
+            val dir = root.resolve(name)
+            check(dir.mkdir())
+            return object : Bucket {
+                override fun names() = dir.list()!!.toSet()
+                override fun create(name: String) = dir.resolve(name).apply { check(createNewFile()) }.outputStream()
+                override fun open(name: String) = Files.newByteChannel(dir.resolve(name).toPath())
+                override fun remove(name: String) { Files.deleteIfExists(dir.resolve(name).toPath()) }
+            }
+        }
+        if (deletionModel) return checkDeletionModel(storage("delete"))
         val activity = startActivitySync(Intent(targetContext, VaultActivity::class.java)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)) as VaultActivity
         if (!settingsOnly) {
@@ -342,16 +358,6 @@ class PlaybackProbe : Instrumentation() {
             report("Update check: Android read package, version and signing certificate from base APK")
             if (safFolder == null) checkCollectionPickers(activity)
             onUi { activity.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
-        }
-        fun storage(name: String): Bucket {
-            val dir = root.resolve(name)
-            check(dir.mkdir())
-            return object : Bucket {
-                override fun names() = dir.list()!!.toSet()
-                override fun create(name: String) = dir.resolve(name).apply { check(createNewFile()) }.outputStream()
-                override fun open(name: String) = Files.newByteChannel(dir.resolve(name).toPath())
-                override fun remove(name: String) { Files.deleteIfExists(dir.resolve(name).toPath()) }
-            }
         }
         val parent = safFolder?.let { testName ->
             require(testName.matches(Regex("HB-Test-[a-f0-9]{8}")))
@@ -460,6 +466,7 @@ class PlaybackProbe : Instrumentation() {
             SystemClock.sleep(350)
             onUi { activity.back() }
         }
+        if (deletion) checkDeletion(activity, restored, note, photo, clip)
         onUi { activity.open(clip) }
         waitUntil("collection player") {
             val p = activity.player
@@ -488,6 +495,101 @@ class PlaybackProbe : Instrumentation() {
             }
             report("Removed generated fixtures from test directory")
         }
+    }
+
+    private fun checkDeletionModel(disk: Bucket) {
+        check(safFolder == null && disk !is FolderDisk)
+        val crypto = VideoBox(PasswordKey { password, salt ->
+            com.lambdapioneer.argon2kt.Argon2Kt().hash(com.lambdapioneer.argon2kt.Argon2Mode.ARGON2_ID,
+                password, salt, 3, 65536, 4, 32).rawHashAsByteArray()
+        })
+        val key = "test".toByteArray()
+        Vault.create(disk, crypto, key).use { v ->
+            val journal = object : Journal {
+                override fun read(): ByteArray? = null
+                override fun write(data: ByteArray?) {}
+            }
+            fun add(name: String, folder: String = ROOT) = v.receive(
+                Batch(listOf("test"), folder, false), journal, name, "text/plain",
+                { name.byteInputStream() }, {}, { _, _, _ -> })
+            v.mkdir(ROOT, "Test")
+            val folder = v.entries.single()
+            val child = add("child", folder.id)
+            val first = add("first")
+            val second = add("second")
+            val retained = add("keep")
+            val beforePreview = disk.names()
+            check(v.deletionTargets(setOf(first.id)).single().id == first.id)
+            check(beforePreview == disk.names())
+            check(v.delete(setOf(first.id)))
+            val ids = setOf(folder.id, second.id, child.id)
+            check(v.deletionTargets(ids).size == 3)
+            check(v.delete(ids))
+            val names = disk.names()
+            check((first.objects + second.objects + child.objects).none { it in names })
+            v.requirePublished(retained)
+        }
+        Vault.unlock(disk, crypto, key).use {
+            val retained = it.entries.single()
+            check(retained.name == "keep")
+            it.reader(retained).use { reader -> reader.verify({}, {}) }
+        }
+        report("Deletion model: preview, single and recursive batch removal and verified reopen passed")
+    }
+
+    // Only the synthetic restored collection in the test cache is eligible.
+    private fun checkDeletion(activity: VaultActivity, restored: Vault, note: Entry, photo: Entry, clip: Entry) {
+        check(safFolder == null && restored.disk !is FolderDisk)
+        fun press(label: String) {
+            val deadline = SystemClock.elapsedRealtime() + 6000
+            val automation = uiAutomation
+            fun find(node: android.view.accessibility.AccessibilityNodeInfo): android.view.accessibility.AccessibilityNodeInfo? {
+                if (node.text?.toString() == label || node.contentDescription?.toString() == label) return node
+                for (index in 0 until node.childCount) {
+                    val child = node.getChild(index) ?: continue
+                    find(child)?.let { return it }
+                }
+                return null
+            }
+            do {
+                waitForIdleSync()
+                val window = automation.rootInActiveWindow
+                if (window != null && window.packageName?.toString() == targetContext.packageName) {
+                    var node = find(window)
+                    while (node != null && !node.isClickable) node = node.parent
+                    if (node?.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK) == true) return
+                }
+                SystemClock.sleep(100)
+            } while (SystemClock.elapsedRealtime() < deadline)
+            error("Button not found: $label, route=${activity.screen}, sheet=${activity.sheet}, focus=${activity.hasWindowFocus()}")
+        }
+        onUi { activity.open(note) }
+        press("Удалить из хранилища")
+        press("Отмена")
+        waitUntil("cancel deletion") { activity.sheet.isEmpty() && activity.screen == Route.VIEW }
+        restored.requirePublished(note)
+        press("Удалить из хранилища")
+        press("Удалить навсегда")
+        waitUntil("delete in viewer") { activity.screen == Route.LIBRARY && activity.items.size == 3 }
+        check(note.objects.none { it in restored.disk.names() })
+        report("Viewer: cancel preserved the file, confirmation removed the encrypted data")
+        press("Выбрать")
+        press("Выбрать все")
+        waitUntil("select all") { activity.selection?.size == 3 }
+        press(clip.name)
+        waitUntil("exclude video") { activity.selection?.size == 2 && clip.id !in activity.selection.orEmpty() }
+        press("Удалить выбранное")
+        press("Отмена")
+        waitUntil("keep selection") { activity.sheet.isEmpty() && activity.selection?.size == 2 }
+        restored.requirePublished(photo)
+        press("Удалить выбранное")
+        press("Удалить навсегда")
+        waitUntil("delete selected") {
+            activity.screen == Route.LIBRARY && activity.selection == null && activity.items.singleOrNull()?.id == clip.id
+        }
+        check(photo.objects.none { it in restored.disk.names() })
+        restored.requirePublished(clip)
+        report("Selection, cancel, folder and photo deletion including preview, retained video passed")
     }
 
     private fun checkCalculator(activity: VaultActivity, synthetic: Vault, restart: Boolean) {
